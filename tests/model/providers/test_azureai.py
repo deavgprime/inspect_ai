@@ -8,6 +8,7 @@ import anyio
 import pytest
 from azure.ai.inference.models import (
     AsyncStreamingChatCompletions,
+    ChatCompletions,
     StreamingChatCompletionsUpdate,
 )
 from azure.core.exceptions import (
@@ -687,6 +688,98 @@ async def test_azureai_streamed_output_without_id_has_no_response_id() -> None:
 
     assert output.completion == "hi"
     assert output.response_id is None
+
+
+_USAGE_WITH_DETAILS = dict(
+    prompt_tokens=1000,
+    completion_tokens=50,
+    total_tokens=1050,
+    prompt_tokens_details=dict(cached_tokens=900),
+    completion_tokens_details=dict(reasoning_tokens=40),
+)
+
+
+def _completion_with_usage(usage: dict[str, Any], streaming: bool) -> Any:
+    choice = dict(index=0, finish_reason="stop")
+    if not streaming:
+        return ChatCompletions(
+            dict(
+                id="response",
+                created=0,
+                model="test-model",
+                choices=[choice | dict(message=dict(role="assistant", content="hi"))],
+                usage=usage,
+            )
+        )
+
+    class _Stream:
+        def __aiter__(self) -> Any:
+            return _updates(
+                [
+                    _update(
+                        dict(
+                            choices=[
+                                choice
+                                | dict(delta=dict(role="assistant", content="hi"))
+                            ]
+                        )
+                    ),
+                    _update(dict(choices=[], usage=usage)),
+                ]
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    return _Stream()
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_azureai_usage_separates_cached_and_reasoning_tokens(
+    streaming: bool,
+) -> None:
+    api = AzureAIAPI(
+        model_name="test-model",
+        base_url="https://example.services.ai.azure.com/models",
+        api_key="test-key",
+        streaming=streaming,
+    )
+    output = await _generate_with_completion(
+        api, _completion_with_usage(_USAGE_WITH_DETAILS, streaming)
+    )
+
+    assert output.usage.input_tokens == 100
+    assert output.usage.input_tokens_cache_read == 900
+    assert output.usage.output_tokens == 50
+    assert output.usage.reasoning_tokens == 40
+    assert output.usage.total_tokens == 1050
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {},
+        dict(prompt_tokens_details=None, completion_tokens_details=None),
+        dict(prompt_tokens_details={}, completion_tokens_details={}),
+        dict(prompt_tokens_details=dict(cached_tokens=None)),
+    ],
+)
+async def test_azureai_usage_without_token_details(details: dict[str, Any]) -> None:
+    api = AzureAIAPI(
+        model_name="test-model",
+        base_url="https://example.services.ai.azure.com/models",
+        api_key="test-key",
+        streaming=False,
+    )
+    usage = dict(prompt_tokens=3, completion_tokens=7, total_tokens=10) | details
+    output = await _generate_with_completion(
+        api, _completion_with_usage(usage, streaming=False)
+    )
+
+    assert output.usage.input_tokens == 3
+    assert output.usage.input_tokens_cache_read is None
+    assert output.usage.reasoning_tokens is None
+    assert output.usage.total_tokens == 10
 
 
 # -- Real client ---------------------------------------------------------------

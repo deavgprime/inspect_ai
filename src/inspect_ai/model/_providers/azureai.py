@@ -2,6 +2,7 @@ import functools
 import json
 import os
 import re
+from collections.abc import Mapping
 from copy import copy
 from logging import getLogger
 from typing import Any, AsyncIterator, Literal, cast
@@ -21,6 +22,7 @@ from azure.ai.inference.models import (
     ChatRequestMessage,
     ChatResponseMessage,
     CompletionsFinishReason,
+    CompletionsUsage,
     ContentItem,
     FunctionCall,
     FunctionDefinition,
@@ -375,11 +377,7 @@ class AzureAIAPI(ModelAPI):
                 choices=chat_completion_choices(
                     response.model, response.choices, tools, handler
                 ),
-                usage=ModelUsage(
-                    input_tokens=response.usage.prompt_tokens,
-                    output_tokens=response.usage.completion_tokens,
-                    total_tokens=response.usage.total_tokens,
-                )
+                usage=_azureai_model_usage(response.usage)
                 if response.usage is not None
                 else None,
                 response_id=response.id or None,
@@ -778,6 +776,40 @@ async def azureai_completion_from_stream(
     if usage is not None:
         response["usage"] = usage
     return ChatCompletions(response)
+
+
+def _azureai_model_usage(usage: CompletionsUsage) -> ModelUsage:
+    """Convert Azure AI usage to `ModelUsage`.
+
+    `prompt_tokens` includes cached tokens, so they are moved to
+    `input_tokens_cache_read`, as `model_usage_from_openai()` does.
+    """
+    cached_tokens = _azureai_usage_detail(
+        usage, "prompt_tokens_details", "cached_tokens"
+    )
+    reasoning_tokens = _azureai_usage_detail(
+        usage, "completion_tokens_details", "reasoning_tokens"
+    )
+    return ModelUsage(
+        input_tokens=usage.prompt_tokens - (cached_tokens or 0),
+        output_tokens=usage.completion_tokens,
+        input_tokens_cache_read=cached_tokens,
+        reasoning_tokens=reasoning_tokens,
+        total_tokens=usage.total_tokens,
+    )
+
+
+def _azureai_usage_detail(
+    usage: CompletionsUsage, details: str, field: str
+) -> int | None:
+    """Read a token count from a usage details object (`None` when absent).
+
+    azure-ai-inference does not declare the details fields, so they are only
+    reachable as mapping items.
+    """
+    value = usage.get(details)
+    count = value.get(field) if isinstance(value, Mapping) else None
+    return count if isinstance(count, int) and not isinstance(count, bool) else None
 
 
 async def chat_request_messages(
